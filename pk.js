@@ -7,6 +7,31 @@
    recordAnswerCloud, getWrongBook, addWrongQuestionRecord, igCurrentUser, ASSET_BASE */
 
 const PK_TABLE = 'pk_rooms';
+const FRIENDS_TABLE = 'friends';
+const INVITES_TABLE = 'pk_invites';
+const PK_LAST_SETUP_KEY = 'ig-pk-last-setup';
+
+let pkFriendsOK = null;        // null=未探测 true/false=好友表是否已建
+let pkInviteToast = null;      // 当前弹出的对战邀请卡
+let pkAutoJoinCode = null;     // URL ?join= 捕获的房间码
+let pkSuppressResume = false;  // 接受邀请跳转 PK 页时跳过会话恢复
+let pkInviteWatchTimer = null;
+let pkInviteWatchErrs = 0;
+
+// 邀请链接 ?join=CODE 捕获（脚本加载即执行，先于 app.js 路由初始化）
+(function () {
+  try {
+    const params = new URLSearchParams(location.search);
+    let code = (params.get('join') || '').trim().toUpperCase();
+    code = code.replace(/[^A-Z0-9]/g, '').slice(0, 4);
+    if (code.length === 4) {
+      pkAutoJoinCode = code;
+      params.delete('join');
+      const qs = params.toString();
+      history.replaceState(null, '', location.pathname + (qs ? '?' + qs : '') + location.hash);
+    }
+  } catch (e) {}
+})();
 
 // ============ PK 历史（localStorage）============
 const PK_HISTORY_KEY = 'ig-quiz-pk-history';
@@ -19,10 +44,10 @@ function addPKHistory(entry) {
 
 // ============ Supabase helper（复用 auth.js 的 fetch 风格）============
 async function pkApi(path, opts) {
+  opts = opts || {};
   const ANON = (typeof SB_ANON_KEY !== 'undefined') ? SB_ANON_KEY : '';
-  const res = await fetch('https://api.igmcq.com' + path, Object.assign({
-    headers: { 'apikey': ANON, 'Authorization': 'Bearer ' + ANON, 'Content-Type': 'application/json' }
-  }, opts || {}));
+  const headers = Object.assign({ 'apikey': ANON, 'Authorization': 'Bearer ' + ANON, 'Content-Type': 'application/json' }, opts.headers || {});
+  const res = await fetch('https://api.igmcq.com' + path, Object.assign({}, opts, { headers }));
   const text = await res.text();
   if (!res.ok) throw new Error((text || '').slice(0, 120) || ('HTTP ' + res.status));
   if (!text) return null;
@@ -54,7 +79,8 @@ function pkSaveSession() {
     localStorage.setItem(PK_STATE_KEY, JSON.stringify({
       role: s.role, code: s.code, questions: s.questions, qCount: s.qCount,
       myScore: s.myScore, oppScore: s.oppScore, myAnswered: s.myAnswered,
-      oppAnswered: s.oppAnswered, status: s.status, myDone: s.myDone, oppDone: s.oppDone
+      oppAnswered: s.oppAnswered, status: s.status, myDone: s.myDone, oppDone: s.oppDone,
+      invite: s.invite ? { id: s.invite.id, toName: s.invite.toName, toSid: s.invite.toSid, createdAt: s.invite.createdAt } : null
     }));
   } catch (e) {}
 }
@@ -80,9 +106,9 @@ async function pkTryResume() {
     // 回到对应界面
     document.getElementById('pk-lobby').style.display = 'none';
     if (pkState.status === 'waiting') {
-      document.getElementById('pk-waiting').style.display = 'block';
-      document.getElementById('pk-wait-code').textContent = pkState.code;
+      pkShowWaiting();
       pkPoll();
+      if (pkState.invite) pkWatchMyInvite();
     } else {
       // playing / done：恢复对战界面（无倒计时）
       document.getElementById('pk-game').style.display = 'block';
@@ -134,7 +160,7 @@ function renderPKView() {
   const title = document.getElementById('view-pk-title');
   title.textContent = '1v1 PK';
   body.innerHTML = `
-    <p style="color:#78716c;font-size:.92rem;margin:0 0 18px;">Challenge a classmate to a real-time duel on the same questions.</p>
+    <p style="color:#78716c;font-size:.92rem;margin:0 0 18px;">Challenge a classmate to a real-time duel — share an invite link, or challenge a friend directly.</p>
 
     <div id="pk-lobby">
       <button id="pk-create-btn" style="width:100%;padding:14px;margin-bottom:14px;border:none;border-radius:14px;background:linear-gradient(135deg,#f59e0b,#d97706);color:#fff;font-weight:800;font-size:14px;cursor:pointer;font-family:inherit;">Create Room</button>
@@ -144,6 +170,7 @@ function renderPKView() {
       </div>
       <div id="pk-join-note" style="width:100%;font-size:.72rem;color:#d97706;font-weight:700;text-align:center;opacity:0;transition:opacity .3s;margin-bottom:10px;"></div>
       <button id="pk-history-btn" style="width:100%;padding:10px;border:2px solid rgba(180,130,70,.12);border-radius:12px;background:none;color:#c4943a;font-weight:700;font-size:13px;cursor:pointer;font-family:inherit;">🏆 PK History</button>
+      <button id="pk-friends-btn" style="width:100%;padding:10px;margin-top:8px;border:2px solid rgba(99,102,241,.15);border-radius:12px;background:none;color:#6366f1;font-weight:700;font-size:13px;cursor:pointer;font-family:inherit;">👥 Friends</button>
     </div>
 
     <div id="pk-setup" style="display:none;">
@@ -157,8 +184,11 @@ function renderPKView() {
 
     <div id="pk-waiting" style="display:none;text-align:center;padding:24px 0;">
       <p style="font-weight:800;color:#1e293b;font-size:1.05rem;margin:0 0 6px;">Waiting for opponent…</p>
-      <p style="color:#78716c;font-size:.85rem;margin:0 0 14px;">Share this room code:</p>
-      <div id="pk-wait-code" style="font-size:2.4rem;font-weight:800;letter-spacing:10px;color:#92400e;background:rgba(245,158,11,.1);border-radius:16px;padding:12px;margin-bottom:14px;"></div>
+      <p style="color:#78716c;font-size:.85rem;margin:0 0 14px;">Share this room code (tap to copy):</p>
+      <div id="pk-wait-code" style="font-size:2.4rem;font-weight:800;letter-spacing:10px;color:#92400e;background:rgba(245,158,11,.1);border-radius:16px;padding:12px;margin-bottom:10px;cursor:pointer;user-select:all;" title="Tap to copy"></div>
+      <div id="pk-wait-invite-note" style="display:none;font-size:.8rem;color:#6366f1;font-weight:700;margin:0 0 12px;"></div>
+      <button id="pk-share-btn" style="width:100%;padding:13px;margin-bottom:6px;border:none;border-radius:14px;background:linear-gradient(135deg,#6366f1,#4f46e5);color:#fff;font-weight:800;font-size:14px;cursor:pointer;font-family:inherit;box-shadow:0 2px 8px rgba(99,102,241,.3);">🔗 Share Invite Link</button>
+      <div id="pk-share-link" style="font-size:.72rem;color:#a8a29e;word-break:break-all;margin:0 0 12px;cursor:pointer;user-select:all;" title="Tap to copy"></div>
       <p id="pk-wait-status" style="color:#a8a29e;font-size:.8rem;">polling…</p>
       <button id="pk-cancel-btn" style="padding:10px 24px;border:2px solid rgba(220,53,69,.2);border-radius:12px;background:#fff;color:#dc3545;font-weight:700;cursor:pointer;font-family:inherit;">Cancel</button>
     </div>
@@ -198,12 +228,28 @@ function renderPKView() {
     if (joinInput.value !== v) joinInput.value = v;
   });
 
-  // 刷新恢复：若会话存档存在，验证房间还活着后直接重连
-  pkTryResume();
+  // 邀请链接自动加入（?join=CODE）优先于会话恢复；等登录门关闭后再入房
+  if (pkAutoJoinCode) {
+    const jCode = pkAutoJoinCode;
+    pkAutoJoinCode = null;
+    const jInp = document.getElementById('pk-join-input');
+    if (jInp) jInp.value = jCode;
+    const jNote = document.getElementById('pk-join-note');
+    if (jNote) { jNote.textContent = 'Joining room ' + jCode + '…'; jNote.style.opacity = '1'; }
+    pkWaitGateThen(() => {
+      try { if (typeof currentPage !== 'undefined' && currentPage !== 'pk' && typeof navigate === 'function') navigate('pk', true); } catch (e) {}
+      pkJoinRoom(jCode);
+    });
+  } else if (!pkSuppressResume) {
+    // 刷新恢复：若会话存档存在，验证房间还活着后直接重连
+    pkTryResume();
+  }
+  pkSuppressResume = false;
 
   document.getElementById('pk-create-btn').onclick = pkShowSetup;
-  document.getElementById('pk-join-btn').onclick = pkJoinRoom;
+  document.getElementById('pk-join-btn').onclick = () => pkJoinRoom();
   document.getElementById('pk-history-btn').onclick = pkShowHistory;
+  document.getElementById('pk-friends-btn').onclick = pkShowFriends;
   document.getElementById('pk-go-btn').onclick = pkCreateRoom;
   document.getElementById('pk-cancel-btn').onclick = pkLeaveRoom;
 }
@@ -227,23 +273,11 @@ function pkShowSetup() {
 async function pkCreateRoom() {
   const checked = [...document.querySelectorAll('#pk-chapters input:checked')].map(i => i.value);
   const count = Math.max(5, Math.min(50, parseInt(document.getElementById('pk-count').value) || 10));
-  // 组题（与 loadQuestionsFromChapters 相同的抽题逻辑，本地完成）
   const CHS = (typeof QUESTION_CHAPTERS !== 'undefined') ? QUESTION_CHAPTERS : [];
   const chIds = checked.length ? checked : CHS.map(c => c.id);
-  // 生成候选
-  const pool = [];
-  for (const ch of CHS) {
-    if (!chIds.includes(ch.id)) continue;
-    for (let i = 1; i <= (ch.count || 0); i++) {
-      const num = String(i).padStart(2, '0');
-      const ans = ch.answers ? ch.answers[i - 1] : null;
-      pool.push({ q: ch.id + '/q' + num + '.jpg', img: true, a: ans ? ans.a : '?', chapter: ch.name });
-    }
-  }
-  if (pool.length < count) { alert('Not enough questions in selected chapters.'); return; }
-  // 洗牌取前 N
-  for (let i = pool.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [pool[i], pool[j]] = [pool[j], pool[i]]; }
-  const qs = pool.slice(0, count).map(q => ({ q: q.q, a: q.a }));
+  const qs = pkBuildQuestions(chIds, count);
+  if (!qs) { alert('Not enough questions in selected chapters.'); return; }
+  try { localStorage.setItem(PK_LAST_SETUP_KEY, JSON.stringify({ chapters: chIds, count })); } catch (e) {}
 
   const code = pkGenCode();
   try {
@@ -252,17 +286,32 @@ async function pkCreateRoom() {
     })});
   } catch (e) { alert('Create failed: ' + e.message); return; }
 
-  pkState = { role: 'host', code, questions: qs, qCount: count, myScore: 0, oppScore: 0, myAnswered: 0, oppAnswered: 0, status: 'waiting', myDone: false, oppDone: false };
-  document.getElementById('pk-setup').style.display = 'none';
-  document.getElementById('pk-waiting').style.display = 'block';
-  document.getElementById('pk-wait-code').textContent = code;
+  pkState = { role: 'host', code, questions: qs, qCount: count, myScore: 0, oppScore: 0, myAnswered: 0, oppAnswered: 0, status: 'waiting', myDone: false, oppDone: false, invite: null };
+  pkShowWaiting();
   pkSaveSession();
   pkPoll();
 }
 
+// 组题（本地抽题，建房/邀请好友共用）
+function pkBuildQuestions(chIds, count) {
+  const CHS = (typeof QUESTION_CHAPTERS !== 'undefined') ? QUESTION_CHAPTERS : [];
+  const pool = [];
+  for (const ch of CHS) {
+    if (!chIds.includes(ch.id)) continue;
+    for (let i = 1; i <= (ch.count || 0); i++) {
+      const num = String(i).padStart(2, '0');
+      const ans = ch.answers ? ch.answers[i - 1] : null;
+      pool.push({ q: ch.id + '/q' + num + '.jpg', img: true, a: ans ? ans.a : '?' });
+    }
+  }
+  if (pool.length < count) return null;
+  for (let i = pool.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [pool[i], pool[j]] = [pool[j], pool[i]]; }
+  return pool.slice(0, count).map(q => ({ q: q.q, a: q.a }));
+}
+
 // ============ 加入 ============
-async function pkJoinRoom() {
-  const code = (document.getElementById('pk-join-input').value || '').trim().toUpperCase();
+async function pkJoinRoom(codeArg) {
+  const code = (typeof codeArg === 'string' ? codeArg : (document.getElementById('pk-join-input').value || '')).trim().toUpperCase();
   if (code.length !== 4) { alert('Room code is 4 characters.'); return; }
   try {
     const rows = await pkApi(`/rest/v1/${PK_TABLE}?code=eq.${code}&select=*`);
@@ -320,6 +369,8 @@ async function pkOnOpponentFled() {
     result.style.display = 'none';
     document.getElementById('pk-lobby').style.display = 'block';
   };
+  // 战后加好友（对方逃跑场景同样保留入口）
+  if (oppSidF) pkRenderAddFriend(result, oppSidF);
 }
 
 // ============ 轮询 ============
@@ -506,7 +557,6 @@ async function pkFinish(room) {
   const win = myScore > oppScore, tie = myScore === oppScore;
   // 历史记录
   const myResult = win ? 'win' : tie ? 'tie' : 'loss';
-  addPKHistory({ date: new Date().toISOString(), code: s.code, myScore, oppScore, result: myResult, opp: oppName });
   // 云端上报（PK 排行榜数据源）；失败静默（本地历史仍有效）
   const meU = (typeof igCurrentUser === 'function') && igCurrentUser();
   // 对手显示名：preferred name 优先，无则用对手玩家 id（学号）截短
@@ -519,6 +569,7 @@ async function pkFinish(room) {
       if (names[oppSid]) oppName = names[oppSid];
     } catch (e) {}
   }
+  addPKHistory({ date: new Date().toISOString(), code: s.code, myScore, oppScore, result: myResult, opp: oppName });
   if (meU && /^\d{8}$/.test(meU.studentId) && Number.isFinite(myScore) && myScore >= 0 && myScore <= s.qCount * 1500 + 100) {
     pkApi('/rest/v1/pk_results', { method: 'POST', body: JSON.stringify({
       student_id: meU.studentId, code: s.code, my_score: Math.round(myScore), opp_score: Math.round(oppScore), result: myResult
@@ -541,13 +592,425 @@ async function pkFinish(room) {
     document.getElementById('pk-lobby').style.display = 'block';
     pkState = null;
   };
+  // 战后加好友：双方都点"加好友"即互为好友
+  if (oppSid) pkRenderAddFriend(result, oppSid);
 }
 
 function pkLeaveRoom() {
-  if (pkState && pkState.pollTimer) clearTimeout(pkState.pollTimer);
+  if (pkState) {
+    if (pkState.pollTimer) clearTimeout(pkState.pollTimer);
+    if (pkState.inviteTimer) clearTimeout(pkState.inviteTimer);
+    // 邀请还在路上：标记取消，对方不再弹卡
+    if (pkState.invite && pkState.status === 'waiting') {
+      pkApi(`/rest/v1/${INVITES_TABLE}?id=eq.${pkState.invite.id}`, { method: 'PATCH', body: JSON.stringify({ status: 'cancelled' }) }).catch(() => {});
+    }
+  }
   pkState = null;
   pkClearSession();
   renderPKView();
+}
+
+// ============ 分享链接 / 小工具 ============
+function pkInviteLink(code) {
+  const base = (typeof BASE !== 'undefined') ? BASE : '';
+  return location.origin + base + '/?join=' + code;
+}
+
+async function pkShareInvite() {
+  if (!pkState || !pkState.code) return;
+  const link = pkInviteLink(pkState.code);
+  if (navigator.share) {
+    try {
+      await navigator.share({ title: 'IG Biology PK', text: 'Join my Biology PK duel! Room code ' + pkState.code, url: link });
+      return;
+    } catch (e) { if (e && e.name === 'AbortError') return; }
+  }
+  const text = 'Join my Biology PK duel! Room code ' + pkState.code + '\n' + link;
+  const ok = await pkCopyText(text);
+  pkToast(ok ? 'Invite copied! Send it to your classmate 📋' : 'Copy this: ' + link);
+}
+
+async function pkCopyText(t) {
+  try { await navigator.clipboard.writeText(t); return true; } catch (e) {}
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = t;
+    ta.style.cssText = 'position:fixed;top:-100px;opacity:0;';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    ta.remove();
+    return !!ok;
+  } catch (e) { return false; }
+}
+
+function pkToast(msg, ms) {
+  let t = document.getElementById('pk-toast');
+  if (!t) {
+    t = document.createElement('div');
+    t.id = 'pk-toast';
+    t.style.cssText = 'position:fixed;top:70px;left:50%;transform:translateX(-50%);z-index:9800;background:#1e293b;color:#fff;padding:10px 18px;border-radius:12px;font-size:.85rem;font-weight:700;box-shadow:0 6px 24px rgba(0,0,0,.3);opacity:0;transition:opacity .25s;max-width:88vw;text-align:center;font-family:inherit;pointer-events:none;';
+    document.body.appendChild(t);
+  }
+  t.textContent = msg;
+  t.style.opacity = '1';
+  clearTimeout(t._tm);
+  t._tm = setTimeout(() => { t.style.opacity = '0'; }, ms || 2400);
+}
+
+// 等登录门关闭后再执行（邀请链接落地时用户可能还没登录）
+function pkWaitGateThen(fn, tries) {
+  const gate = document.getElementById('auth-gate');
+  const visible = gate && gate.style.display !== 'none';
+  if (!visible || (tries || 0) > 240) { fn(); return; }
+  setTimeout(() => pkWaitGateThen(fn, (tries || 0) + 1), 500);
+}
+
+// 等待界面（房码 + 分享链接 + 邀请状态）
+function pkShowWaiting() {
+  document.getElementById('pk-setup').style.display = 'none';
+  document.getElementById('pk-lobby').style.display = 'none';
+  document.getElementById('pk-waiting').style.display = 'block';
+  document.getElementById('pk-wait-code').textContent = pkState.code;
+  const link = pkInviteLink(pkState.code);
+  const linkEl = document.getElementById('pk-share-link');
+  if (linkEl) { linkEl.textContent = link; linkEl.onclick = async () => { if (await pkCopyText(link)) pkToast('Link copied!'); }; }
+  const sb = document.getElementById('pk-share-btn');
+  if (sb) sb.onclick = pkShareInvite;
+  const codeEl = document.getElementById('pk-wait-code');
+  if (codeEl) codeEl.onclick = async () => { if (await pkCopyText(pkState.code)) pkToast('Room code copied!'); };
+  const note = document.getElementById('pk-wait-invite-note');
+  if (note) {
+    note.style.display = 'none';
+    note.style.color = '#6366f1';
+    if (pkState.invite) { note.style.display = 'block'; note.textContent = '⚔ Invited ' + pkState.invite.toName + ' — waiting for them to accept…'; }
+  }
+}
+
+// ============ 好友系统（好友码 / 战后互加）============
+function pkModalClose(id) { const m = document.getElementById(id); if (m) m.remove(); }
+
+async function pkProbeFriends() {
+  if (pkFriendsOK !== null) return pkFriendsOK;
+  try { await pkApi(`/rest/v1/${FRIENDS_TABLE}?select=id&limit=1`); pkFriendsOK = true; }
+  catch (e) { pkFriendsOK = false; }
+  return pkFriendsOK;
+}
+
+async function pkShowFriends() {
+  const u = (typeof igCurrentUser === 'function') && igCurrentUser();
+  if (!u || !u.studentId) { alert('Please sign in to use friends.'); return; }
+  if (!(await pkProbeFriends())) {
+    alert('Friends is not enabled yet —\nthe friends tables need to be created in Supabase first (supabase-friends-setup.sql).');
+    return;
+  }
+  pkModalClose('pk-friends-modal');
+  const ov = document.createElement('div');
+  ov.id = 'pk-friends-modal';
+  ov.style.cssText = 'position:fixed;inset:0;background:rgba(245,240,232,.9);display:flex;align-items:center;justify-content:center;z-index:9700;padding:20px;';
+  ov.innerHTML = `
+    <div style="background:#fff;border-radius:20px;padding:22px;width:min(420px,92vw);max-height:78vh;overflow:auto;box-shadow:0 12px 40px rgba(0,0,0,.2);">
+      <h3 style="margin:0 0 12px;text-align:center;font-weight:800;color:#1e293b;">👥 Friends</h3>
+      <div style="background:rgba(245,158,11,.08);border-radius:12px;padding:10px 12px;text-align:center;margin-bottom:12px;">
+        <div style="font-size:.68rem;font-weight:800;color:#a8a29e;letter-spacing:1px;margin-bottom:2px;">YOUR FRIEND CODE</div>
+        <div style="font-size:1.45rem;font-weight:800;letter-spacing:4px;color:#92400e;">${pkEscape(u.studentId)}</div>
+        <button id="pk-fc-copy" style="margin-top:6px;padding:6px 14px;border:1.5px solid rgba(180,130,70,.2);border-radius:10px;background:#fff;color:#c4943a;font-weight:800;font-size:12px;cursor:pointer;font-family:inherit;">📋 Copy Code</button>
+      </div>
+      <div style="display:flex;gap:8px;">
+        <input id="pk-f-add-input" placeholder="add by friend code (8 digits)" maxlength="8" inputmode="numeric" autocomplete="off" style="flex:1;min-width:0;padding:10px 12px;border:2px solid rgba(99,102,241,.15);border-radius:12px;font-family:inherit;font-weight:700;font-size:13px;letter-spacing:1px;">
+        <button id="pk-f-add-btn" style="padding:10px 16px;border:none;border-radius:12px;background:linear-gradient(135deg,#6366f1,#4f46e5);color:#fff;font-weight:800;font-size:13px;cursor:pointer;font-family:inherit;">Add</button>
+      </div>
+      <div id="pk-f-add-msg" style="font-size:.72rem;color:#64748b;font-weight:700;text-align:center;min-height:1.2em;margin:6px 0 8px;"></div>
+      <div id="pk-f-reqs"></div>
+      <div id="pk-f-list"></div>
+      <button id="pk-f-close" style="width:100%;padding:10px;margin-top:10px;border:2px solid rgba(180,130,70,.12);border-radius:12px;background:none;color:#c4943a;font-weight:700;font-size:13px;cursor:pointer;font-family:inherit;">Close</button>
+    </div>`;
+  document.body.appendChild(ov);
+  ov.addEventListener('click', e => { if (e.target === ov) pkModalClose('pk-friends-modal'); });
+  document.getElementById('pk-f-close').onclick = () => pkModalClose('pk-friends-modal');
+  document.getElementById('pk-fc-copy').onclick = async () => {
+    const ok = await pkCopyText(u.studentId);
+    pkToast(ok ? 'Friend code copied!' : 'Your code: ' + u.studentId);
+  };
+  const addInput = document.getElementById('pk-f-add-input');
+  const doAdd = async () => {
+    const msg = document.getElementById('pk-f-add-msg');
+    const sid = (addInput.value || '').replace(/\D/g, '');
+    if (sid !== addInput.value) addInput.value = sid;
+    if (!/^\d{8}$/.test(sid)) { msg.textContent = 'Friend code is 8 digits'; msg.style.color = '#ef4444'; return; }
+    if (sid === u.studentId) { msg.textContent = "That's your own code 🙂"; msg.style.color = '#ef4444'; return; }
+    msg.textContent = 'Checking…'; msg.style.color = '#64748b';
+    try {
+      const ex = await pkApi(`/rest/v1/ig_users?student_id=eq.${sid}&select=student_id&limit=1`);
+      if (!ex || !ex.length) { msg.textContent = 'No player with this code'; msg.style.color = '#ef4444'; return; }
+    } catch (e) {}
+    const r = await pkAddFriend('sid_' + sid);
+    msg.textContent = r.msg; msg.style.color = r.state === 'accepted' ? '#10b981' : (r.ok ? '#64748b' : '#ef4444');
+    if (r.ok) { addInput.value = ''; pkRenderFriendsList(); }
+  };
+  addInput.addEventListener('keydown', e => { if (e.key === 'Enter') doAdd(); });
+  document.getElementById('pk-f-add-btn').onclick = doAdd;
+  pkRenderFriendsList();
+}
+
+async function pkRenderFriendsList() {
+  const u = (typeof igCurrentUser === 'function') && igCurrentUser();
+  const reqsEl = document.getElementById('pk-f-reqs');
+  const listEl = document.getElementById('pk-f-list');
+  if (!u || !reqsEl || !listEl) return;
+  const me = 'sid_' + u.studentId;
+  let rows;
+  try { rows = await pkApi(`/rest/v1/${FRIENDS_TABLE}?or=(requester_id.eq.${me},addressee_id.eq.${me})&select=*&order=created_at.desc&limit=500`); }
+  catch (e) { return; }
+  rows = rows || [];
+  const accepted = [], incoming = [];
+  for (const r of rows) {
+    if (r.status === 'accepted') accepted.push(r);
+    else if (r.status === 'pending' && r.addressee_id === me) incoming.push(r);
+  }
+  const otherOf = r => r.requester_id === me ? r.addressee_id : r.requester_id;
+  const names = {};
+  try {
+    const sids = [...accepted, ...incoming].map(r => String(otherOf(r)).replace(/^sid_/, ''));
+    const nm = (typeof igPrefetchNames === 'function') ? await igPrefetchNames(sids) : {};
+    Object.assign(names, nm);
+  } catch (e) {}
+  const nameOf = id => { const s = String(id).replace(/^sid_/, ''); return names[s] || s; };
+
+  // 好友请求（待接受）
+  reqsEl.innerHTML = incoming.length ? `
+    <div style="font-size:.68rem;font-weight:800;color:#78716c;letter-spacing:1px;margin:8px 0 6px;">FRIEND REQUESTS (${incoming.length})</div>
+    ${incoming.map(r => `
+      <div style="display:flex;align-items:center;gap:6px;padding:8px 10px;border:1px solid #f0ebe0;border-radius:12px;margin-bottom:6px;">
+        <span style="flex:1;font-size:.85rem;font-weight:700;color:#334155;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${pkEscape(nameOf(otherOf(r)))}</span>
+        <button data-acc="${r.id}" title="Accept" style="padding:7px 12px;border:none;border-radius:10px;background:rgba(16,185,129,.12);color:#10b981;font-weight:800;font-size:13px;cursor:pointer;font-family:inherit;">✓ Accept</button>
+        <button data-rej="${r.id}" title="Decline" style="padding:7px 10px;border:1.5px solid rgba(220,53,69,.15);border-radius:10px;background:#fff;color:#dc3545;font-weight:800;font-size:12px;cursor:pointer;font-family:inherit;">✕</button>
+      </div>`).join('')}` : '';
+  reqsEl.querySelectorAll('[data-acc]').forEach(b => b.onclick = async () => {
+    try { await pkApi(`/rest/v1/${FRIENDS_TABLE}?id=eq.${b.dataset.acc}`, { method: 'PATCH', body: JSON.stringify({ status: 'accepted' }) }); } catch (e) {}
+    pkRenderFriendsList();
+  });
+  reqsEl.querySelectorAll('[data-rej]').forEach(b => b.onclick = async () => {
+    try { await pkApi(`/rest/v1/${FRIENDS_TABLE}?id=eq.${b.dataset.rej}`, { method: 'DELETE' }); } catch (e) {}
+    pkRenderFriendsList();
+  });
+
+  // 好友列表
+  listEl.innerHTML = accepted.length ? `
+    <div style="font-size:.68rem;font-weight:800;color:#78716c;letter-spacing:1px;margin:8px 0 6px;">FRIENDS (${accepted.length})</div>
+    ${accepted.map(r => `
+      <div style="display:flex;align-items:center;gap:6px;padding:8px 10px;border:1px solid #f0ebe0;border-radius:12px;margin-bottom:6px;">
+        <span style="flex:1;font-size:.85rem;font-weight:700;color:#334155;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${pkEscape(nameOf(otherOf(r)))}</span>
+        <button data-ch="${pkEscape(String(otherOf(r)).replace(/^sid_/, ''))}" data-ch-name="${pkEscape(nameOf(otherOf(r)))}" title="Invite to a duel" style="padding:7px 12px;border:none;border-radius:10px;background:linear-gradient(135deg,#f59e0b,#d97706);color:#fff;font-weight:800;font-size:12px;cursor:pointer;font-family:inherit;">⚔ Challenge</button>
+        <button data-rm="${r.id}" title="Remove" style="padding:7px 10px;border:1.5px solid rgba(148,163,184,.25);border-radius:10px;background:#fff;color:#94a3b8;font-weight:800;font-size:12px;cursor:pointer;font-family:inherit;">✕</button>
+      </div>`).join('')}` : '<p style="text-align:center;color:#a8a29e;font-size:.76rem;font-weight:600;margin:10px 0;">No friends yet — add classmates by code,<br>or tap "Add friend" after a duel.</p>';
+  listEl.querySelectorAll('[data-ch]').forEach(b => b.onclick = () => pkChallengeFriend(b.dataset.ch, b.dataset.chName));
+  listEl.querySelectorAll('[data-rm]').forEach(b => b.onclick = async () => {
+    if (!confirm('Remove this friend?')) return;
+    try { await pkApi(`/rest/v1/${FRIENDS_TABLE}?id=eq.${b.dataset.rm}`, { method: 'DELETE' }); } catch (e) {}
+    pkRenderFriendsList();
+  });
+}
+
+// 加好友：对方已发请求 → 直接成为好友；否则发请求（双方都点 = 互为好友）
+async function pkAddFriend(targetId) {
+  const u = (typeof igCurrentUser === 'function') && igCurrentUser();
+  if (!u || !u.studentId) return { ok: false, msg: 'Please sign in first', state: 'error' };
+  const me = 'sid_' + u.studentId;
+  targetId = 'sid_' + String(targetId).replace(/^sid_/, '');
+  if (targetId === me) return { ok: false, msg: "That's you!", state: 'error' };
+  try {
+    const rows = await pkApi(`/rest/v1/${FRIENDS_TABLE}?or=(and(requester_id.eq.${me},addressee_id.eq.${targetId}),and(requester_id.eq.${targetId},addressee_id.eq.${me}))&select=*&limit=1`);
+    if (rows && rows.length) {
+      const r = rows[0];
+      if (r.status === 'accepted') return { ok: true, msg: 'Already friends ✓', state: 'accepted' };
+      if (r.requester_id === targetId) {
+        await pkApi(`/rest/v1/${FRIENDS_TABLE}?id=eq.${r.id}`, { method: 'PATCH', body: JSON.stringify({ status: 'accepted' }) });
+        return { ok: true, msg: 'You are now friends! 🎉', state: 'accepted' };
+      }
+      return { ok: true, msg: 'Request already sent ✓', state: 'sent' };
+    }
+    await pkApi(`/rest/v1/${FRIENDS_TABLE}`, { method: 'POST', body: JSON.stringify({ requester_id: me, addressee_id: targetId, status: 'pending' }) });
+    return { ok: true, msg: 'Request sent — friends when they add you back ✓', state: 'sent' };
+  } catch (e) {
+    return { ok: false, msg: 'Failed: ' + (e.message || 'network error'), state: 'error' };
+  }
+}
+
+// 战后加好友区块（结算页/对方逃跑页）
+async function pkRenderAddFriend(container, oppSidRaw) {
+  const u = (typeof igCurrentUser === 'function') && igCurrentUser();
+  if (!u || !u.studentId || !oppSidRaw) return;
+  const tgt = 'sid_' + String(oppSidRaw).replace(/^sid_/, '');
+  if (tgt === 'sid_' + u.studentId) return;
+  let st = 'none';
+  try {
+    const me = 'sid_' + u.studentId;
+    const rows = await pkApi(`/rest/v1/${FRIENDS_TABLE}?or=(and(requester_id.eq.${me},addressee_id.eq.${tgt}),and(requester_id.eq.${tgt},addressee_id.eq.${me}))&select=*&limit=1`);
+    if (rows && rows.length) {
+      const r = rows[0];
+      st = r.status === 'accepted' ? 'accepted' : (r.requester_id === tgt ? 'incoming' : 'sent');
+    }
+  } catch (e) { return; } // 好友表未启用：静默
+  const box = document.createElement('div');
+  box.id = 'pk-addfriend-box';
+  box.style.cssText = 'margin:14px 0;';
+  container.appendChild(box);
+  const render = (state) => {
+    if (state === 'accepted') {
+      box.innerHTML = '<div style="font-size:.8rem;color:#10b981;font-weight:800;">✓ You are friends now</div>';
+    } else if (state === 'sent') {
+      box.innerHTML = '<div style="font-size:.8rem;color:#a8a29e;font-weight:700;">Friend request sent ✓ — friends when they add you back</div>';
+    } else {
+      box.innerHTML = `<button id="pk-af-btn" style="padding:11px 24px;border:2px solid rgba(99,102,241,.25);border-radius:12px;background:rgba(99,102,241,.06);color:#6366f1;font-weight:800;font-size:13px;cursor:pointer;font-family:inherit;">${state === 'incoming' ? '✓ Accept friend request' : '➕ Add opponent as friend'}</button>`;
+      const b = box.querySelector('#pk-af-btn');
+      b.onclick = async () => {
+        b.disabled = true; b.textContent = '…';
+        const r = await pkAddFriend(tgt);
+        if (r.state === 'accepted') { render('accepted'); pkToast('You are now friends! 🎉'); }
+        else if (r.state === 'sent') { render('sent'); }
+        else { b.disabled = false; b.textContent = '➕ Add opponent as friend'; alert(r.msg); }
+      };
+    }
+  };
+  render(st);
+}
+
+// ============ 好友邀请对战 ============
+async function pkChallengeFriend(fSid, fName) {
+  const u = (typeof igCurrentUser === 'function') && igCurrentUser();
+  if (!u || !u.studentId) { alert('Please sign in first.'); return; }
+  if (pkState && pkState.status !== 'finished') { alert('Finish your current duel first!'); return; }
+  // 房间设置：沿用上次建房配置（默认全部章节 10 题）
+  let chIds = null, count = 10;
+  try {
+    const s = JSON.parse(localStorage.getItem(PK_LAST_SETUP_KEY) || 'null');
+    if (s && Array.isArray(s.chapters) && s.chapters.length) chIds = s.chapters;
+    if (s && Number.isFinite(s.count)) count = Math.max(5, Math.min(50, s.count));
+  } catch (e) {}
+  const CHS = (typeof QUESTION_CHAPTERS !== 'undefined') ? QUESTION_CHAPTERS : [];
+  if (!chIds) chIds = CHS.map(c => c.id);
+  const qs = pkBuildQuestions(chIds, count);
+  if (!qs) { alert('Not enough questions.'); return; }
+
+  const code = pkGenCode();
+  try {
+    await pkApi(`/rest/v1/${PK_TABLE}`, { method: 'POST', body: JSON.stringify({
+      code, host_id: pkMyId(), chapters: chIds, q_count: count, questions: qs, status: 'waiting'
+    })});
+  } catch (e) { alert('Create failed: ' + e.message); return; }
+
+  // 邀请快照：带我的显示名
+  let myName = pkMyName();
+  try {
+    const nm = (typeof igPrefetchNames === 'function') ? await igPrefetchNames([u.studentId]) : {};
+    myName = nm[u.studentId] || myName;
+  } catch (e) {}
+  let invId = null, createdAt = new Date().toISOString();
+  try {
+    const rows = await pkApi(`/rest/v1/${INVITES_TABLE}`, { method: 'POST', headers: { 'Prefer': 'return=representation' }, body: JSON.stringify({
+      from_id: pkMyId(), from_name: myName, to_id: 'sid_' + String(fSid).replace(/^sid_/, ''), room_code: code, status: 'pending'
+    })});
+    if (rows && rows.length) { invId = rows[0].id; createdAt = rows[0].created_at || createdAt; }
+  } catch (e) {}
+
+  pkState = { role: 'host', code, questions: qs, qCount: count, myScore: 0, oppScore: 0, myAnswered: 0, oppAnswered: 0, status: 'waiting', myDone: false, oppDone: false, invite: invId ? { id: invId, toName: fName || 'friend', toSid: String(fSid).replace(/^sid_/, ''), createdAt: Date.parse(createdAt) || Date.now() } : null };
+  pkModalClose('pk-friends-modal');
+  pkShowWaiting();
+  pkSaveSession();
+  pkPoll();
+  if (pkState.invite) pkWatchMyInvite();
+  if (!invId) pkToast('Room created — share the link below!');
+}
+
+// 房主侧：盯邀请状态（对方接受/拒绝/过期）
+function pkWatchMyInvite() {
+  if (!pkState || !pkState.invite || pkState.status !== 'waiting') return;
+  if (pkState.inviteTimer) clearTimeout(pkState.inviteTimer);
+  pkState.inviteTimer = setTimeout(async () => {
+    if (!pkState || !pkState.invite || pkState.status !== 'waiting') return;
+    let st = 'pending';
+    try {
+      const rows = await pkApi(`/rest/v1/${INVITES_TABLE}?id=eq.${pkState.invite.id}&select=status&limit=1`);
+      if (rows && rows.length) st = rows[0].status;
+    } catch (e) {}
+    const note = document.getElementById('pk-wait-invite-note');
+    if (note && st !== 'pending') {
+      if (st === 'accepted') { note.textContent = '✓ ' + pkState.invite.toName + ' accepted — waiting for them to enter…'; }
+      else if (st === 'declined') { note.style.color = '#ef4444'; note.textContent = '😔 ' + pkState.invite.toName + ' declined — share the link below instead!'; }
+      else { note.style.color = '#d97706'; note.textContent = 'Invite expired — share the link below instead!'; }
+    }
+    // 5 分钟无人接受 → 自动过期
+    if (st === 'pending' && Date.now() - (pkState.invite.createdAt || 0) > 300000) {
+      try { await pkApi(`/rest/v1/${INVITES_TABLE}?id=eq.${pkState.invite.id}`, { method: 'PATCH', body: JSON.stringify({ status: 'expired' }) }); st = 'expired'; } catch (e) {}
+    }
+    if (pkState && pkState.invite && pkState.status === 'waiting') pkWatchMyInvite();
+  }, 3000);
+}
+
+// 被邀请方：全局轮询（登录后每 8s，页面隐藏时暂停）
+function pkStartInviteWatch() {
+  if (pkInviteWatchTimer) return;
+  pkInviteWatchTimer = setInterval(pkPollInvites, 8000);
+}
+async function pkPollInvites() {
+  if (document.hidden) return;
+  const u = (typeof igCurrentUser === 'function') && igCurrentUser();
+  if (!u || !u.studentId) return;
+  const me = 'sid_' + u.studentId;
+  try {
+    const cutoff = new Date(Date.now() - 5 * 60 * 1000).toISOString();
+    const rows = await pkApi(`/rest/v1/${INVITES_TABLE}?to_id=eq.${me}&status=eq.pending&created_at=gte.${cutoff}&order=created_at.desc&limit=5&select=*`);
+    pkInviteWatchErrs = 0;
+    // 顺手把过期的待处理邀请标记掉
+    pkApi(`/rest/v1/${INVITES_TABLE}?to_id=eq.${me}&status=eq.pending&created_at=lt.${cutoff}`, { method: 'PATCH', body: JSON.stringify({ status: 'expired' }) }).catch(() => {});
+    if (rows && rows.length && !pkInviteToast) {
+      const inv = rows[rows.length - 1]; // 最旧的先处理
+      try {
+        const rm = await pkApi(`/rest/v1/${PK_TABLE}?code=***}&select=status&limit=1`);
+        if (rm && rm.length && rm[0].status === 'waiting') pkShowInviteToast(inv);
+        else pkApi(`/rest/v1/${INVITES_TABLE}?id=eq.${inv.id}`, { method: 'PATCH', body: JSON.stringify({ status: 'expired' }) }).catch(() => {});
+      } catch (e) {}
+    }
+  } catch (e) {
+    // 连续失败（好友表未建等）：静默停止
+    pkInviteWatchErrs++;
+    if (pkInviteWatchErrs >= 2 && pkInviteWatchTimer) { clearInterval(pkInviteWatchTimer); pkInviteWatchTimer = null; }
+  }
+}
+
+function pkCloseInviteToast() {
+  if (pkInviteToast) { pkInviteToast.remove(); pkInviteToast = null; }
+}
+
+function pkShowInviteToast(inv) {
+  pkCloseInviteToast();
+  const t = document.createElement('div');
+  t.id = 'pk-invite-toast';
+  t.style.cssText = 'position:fixed;left:50%;bottom:24px;transform:translateX(-50%);z-index:9800;background:#fff;border:1.5px solid rgba(99,102,241,.3);border-radius:16px;padding:16px 18px;width:min(360px,92vw);box-shadow:0 12px 40px rgba(0,0,0,.25);text-align:center;font-family:inherit;';
+  t.innerHTML = `
+    <div style="font-size:.95rem;font-weight:800;color:#1e293b;margin-bottom:2px;">⚔️ ${pkEscape(inv.from_name || 'A friend')} challenges you to a PK!</div>
+    <div style="font-size:.7rem;color:#a8a29e;font-weight:700;margin-bottom:12px;">Room ${pkEscape(inv.room_code)}</div>
+    <div style="display:flex;gap:10px;">
+      <button id="pk-inv-accept" style="flex:1;padding:11px;border:none;border-radius:12px;background:linear-gradient(135deg,#f59e0b,#d97706);color:#fff;font-weight:800;font-size:13px;cursor:pointer;font-family:inherit;">⚔ Accept &amp; Battle</button>
+      <button id="pk-inv-decline" style="padding:11px 16px;border:2px solid rgba(220,53,69,.2);border-radius:12px;background:none;color:#dc3545;font-weight:800;font-size:13px;cursor:pointer;font-family:inherit;">Decline</button>
+    </div>`;
+  document.body.appendChild(t);
+  pkInviteToast = t;
+  t.querySelector('#pk-inv-accept').onclick = () => pkAcceptInvite(inv);
+  t.querySelector('#pk-inv-decline').onclick = async () => {
+    pkCloseInviteToast();
+    try { await pkApi(`/rest/v1/${INVITES_TABLE}?id=eq.${inv.id}`, { method: 'PATCH', body: JSON.stringify({ status: 'declined' }) }); } catch (e) {}
+  };
+}
+
+async function pkAcceptInvite(inv) {
+  if (pkState && pkState.status !== 'finished') { alert('Finish your current duel first!'); return; }
+  pkCloseInviteToast();
+  try { await pkApi(`/rest/v1/${INVITES_TABLE}?id=eq.${inv.id}`, { method: 'PATCH', body: JSON.stringify({ status: 'accepted' }) }); } catch (e) {}
+  pkSuppressResume = true;
+  if (typeof navigate === 'function') { try { navigate('pk', true); } catch (e) {} }
+  setTimeout(() => pkJoinRoom(inv.room_code), 300);
 }
 
 // ============ 历史 ============
@@ -570,3 +1033,17 @@ function pkShowHistory() {
     </div>`;
   document.body.appendChild(ov);
 }
+
+// ============ 启动钩子 ============
+// 邀请链接落地在非 PK 路径：壳初始化完成后自动跳到 PK 页
+document.addEventListener('DOMContentLoaded', () => {
+  if (pkAutoJoinCode) {
+    setTimeout(() => {
+      try {
+        if (typeof navigate === 'function' && typeof pageFromPath === 'function' && pageFromPath() !== 'pk') navigate('pk', true);
+      } catch (e) {}
+    }, 200);
+  }
+});
+// 好友对战邀请监听（登录后生效；表未建自动停）
+pkStartInviteWatch();

@@ -39,6 +39,8 @@ Backup mirrors: [biologyjumpig.vercel.app](https://biologyjumpig.vercel.app) · 
 
 ### 1v1 PK
 - Room-based duels: create a room (chapter select, 5–50 questions), opponent joins with a 4-character code
+- Invite links: share `…/?join=CODE` — friends tap the link and drop straight into the room
+- Friends: add classmates by 8-digit friend code, add each other after a duel, challenge friends directly (they get a live invite popup)
 - Synchronized 3-2-1 countdown, same questions in the same order
 - Time-based scoring: `max(100, 1500 − 50/s)` — answer in 10s for 1000 points, wrong = 0
 - Live scoreboard synced every 1.5s; settles only when both players finish
@@ -61,7 +63,7 @@ Browser (static SPA, zero build step)
   ├── GitHub Pages / Vercel   — static hosting + CDN
   ├── igmcq.com               — custom domain (Cloudflare DNS → Vercel)
   └── api.igmcq.com           — Cloudflare Worker relay → Supabase (China-friendly)
-        └── Supabase Postgres — users, answers, PK rooms/results (RLS-hardened)
+        └── Supabase Postgres — users, answers, PK rooms/results, friends/invites (RLS-hardened)
 ```
 
 - **No build tooling**: plain HTML/JS/CSS — `pk.js`, `auth.js`, `app.js` layered on the original single-file quiz engine
