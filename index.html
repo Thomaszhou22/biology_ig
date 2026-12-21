@@ -22,6 +22,17 @@
   window.ASSET_BASE = base.replace(/\/$/, '') + '/';
 })();
 </script>
+<script>
+// 登录前先藏住全部内容（防闪现内部 UI）：auth.js 在鉴权完成后移除 pre-auth
+try {
+  var __authS = sessionStorage.getItem('ig-auth-user');
+  if (!__authS || !/"studentId"\s*:\s*"\d{8}"/.test(__authS)) document.documentElement.classList.add('pre-auth');
+} catch (e) { document.documentElement.classList.add('pre-auth'); }
+</script>
+<style>
+/* 未登录：内容全藏（登录门 #auth-gate 除外），登录后由 auth.js 移除 */
+html.pre-auth body > *:not(#auth-gate) { visibility: hidden; }
+</style>
     <!-- Google Fonts removed for faster loading in China -->
     <style>
 * { margin: 0; padding: 0; box-sizing: border-box; }

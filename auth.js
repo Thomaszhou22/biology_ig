@@ -141,6 +141,7 @@ async function doGateAuth() {
     currentUser = { studentId: sid };
     sessionStorage.setItem('ig-auth-user', JSON.stringify(currentUser));
     openGate(false);
+    document.documentElement.classList.remove('pre-auth'); // 登录成功：显示内容
     renderAuthUI();
     renderDrawerUser();
     syncCloudToLocal();
@@ -158,6 +159,7 @@ function openGate(open) {
 function logout() {
   currentUser = null;
   sessionStorage.removeItem('ig-auth-user');
+  document.documentElement.classList.add('pre-auth'); // 退出后重新藏内容
   renderAuthUI();
   renderDrawerUser();
   openGate(true);
@@ -284,7 +286,11 @@ async function openLeaderboard() {
 // === 启动：未登录强制弹门，已登录直接进 ===
 function authInit() {
   renderAuthUI();
-  if (!currentUser) openGate(true);
+  if (currentUser) {
+    document.documentElement.classList.remove('pre-auth'); // 已登录：显示内容
+  } else {
+    openGate(true);
+  }
 }
 document.addEventListener('DOMContentLoaded', authInit);
 if (document.readyState !== 'loading') authInit();
