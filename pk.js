@@ -98,7 +98,7 @@ async function pkTryResume() {
   const saved = pkLoadSession();
   if (!saved || !saved.code || saved.status === 'finished') return;
   try {
-    const rows = await pkApi(`/rest/v1/${PK_TABLE}?code=***}&select=*`);
+    const rows = await pkApi(`/rest/v1/${PK_TABLE}?code=eq.${saved.code}&select=*`);
     if (!rows || !rows.length) { pkClearSession(); return; }  // 房间已结算删除
     const room = rows[0];
     // 恢复本地状态
@@ -631,17 +631,28 @@ async function pkShareInvite() {
 }
 
 async function pkCopyText(t) {
-  try { await navigator.clipboard.writeText(t); return true; } catch (e) {}
+  // 现代剪贴板 API（HTTPS 环境优先）
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(t);
+      return true;
+    }
+  } catch (e) {}
+  // 兼容回退（iOS Safari / 微信内置浏览器）：textarea + execCommand
   try {
     const ta = document.createElement('textarea');
     ta.value = t;
-    ta.style.cssText = 'position:fixed;top:-100px;opacity:0;';
+    ta.setAttribute('readonly', '');
+    ta.style.cssText = 'position:fixed;top:0;left:0;opacity:0;pointer-events:none;';
     document.body.appendChild(ta);
+    ta.focus();
     ta.select();
+    try { ta.setSelectionRange(0, String(t).length); } catch (e) {}
     const ok = document.execCommand('copy');
     ta.remove();
-    return !!ok;
-  } catch (e) { return false; }
+    if (ok) return true;
+  } catch (e) {}
+  return false;
 }
 
 function pkToast(msg, ms) {
@@ -674,11 +685,16 @@ function pkShowWaiting() {
   document.getElementById('pk-wait-code').textContent = pkState.code;
   const link = pkInviteLink(pkState.code);
   const linkEl = document.getElementById('pk-share-link');
-  if (linkEl) { linkEl.textContent = link; linkEl.onclick = async () => { if (await pkCopyText(link)) pkToast('Link copied!'); }; }
+  if (linkEl) { linkEl.textContent = link; linkEl.onclick = async () => { const ok = await pkCopyText(link); pkToast(ok ? 'Invite link copied!' : 'Press & hold the link to copy'); }; }
   const sb = document.getElementById('pk-share-btn');
   if (sb) sb.onclick = pkShareInvite;
   const codeEl = document.getElementById('pk-wait-code');
-  if (codeEl) codeEl.onclick = async () => { if (await pkCopyText(pkState.code)) pkToast('Room code copied!'); };
+  if (codeEl) codeEl.onclick = async () => {
+    const ok = await pkCopyText(pkState.code);
+    pkToast(ok ? 'Room code copied: ' + pkState.code : 'Press & hold the code to copy');
+    codeEl.style.background = 'rgba(245,158,11,.25)';
+    setTimeout(() => { if (codeEl) codeEl.style.background = 'rgba(245,158,11,.1)'; }, 350);
+  };
   const note = document.getElementById('pk-wait-invite-note');
   if (note) {
     note.style.display = 'none';
@@ -713,7 +729,7 @@ async function pkShowFriends() {
       <h3 style="margin:0 0 12px;text-align:center;font-weight:800;color:#1e293b;">👥 Friends</h3>
       <div style="background:rgba(245,158,11,.08);border-radius:12px;padding:10px 12px;text-align:center;margin-bottom:12px;">
         <div style="font-size:.68rem;font-weight:800;color:#a8a29e;letter-spacing:1px;margin-bottom:2px;">YOUR FRIEND CODE</div>
-        <div style="font-size:1.45rem;font-weight:800;letter-spacing:4px;color:#92400e;">${pkEscape(u.studentId)}</div>
+        <div id="pk-fc-code" style="font-size:1.45rem;font-weight:800;letter-spacing:4px;color:#92400e;cursor:pointer;user-select:all;" title="Tap to copy">${pkEscape(u.studentId)}</div>
         <button id="pk-fc-copy" style="margin-top:6px;padding:6px 14px;border:1.5px solid rgba(180,130,70,.2);border-radius:10px;background:#fff;color:#c4943a;font-weight:800;font-size:12px;cursor:pointer;font-family:inherit;">📋 Copy Code</button>
       </div>
       <div style="display:flex;gap:8px;">
@@ -728,6 +744,11 @@ async function pkShowFriends() {
   document.body.appendChild(ov);
   ov.addEventListener('click', e => { if (e.target === ov) pkModalClose('pk-friends-modal'); });
   document.getElementById('pk-f-close').onclick = () => pkModalClose('pk-friends-modal');
+  const fcCode = document.getElementById('pk-fc-code');
+  if (fcCode) fcCode.onclick = async () => {
+    const ok = await pkCopyText(u.studentId);
+    pkToast(ok ? 'Friend code copied: ' + u.studentId : 'Press & hold the code to copy');
+  };
   document.getElementById('pk-fc-copy').onclick = async () => {
     const ok = await pkCopyText(u.studentId);
     pkToast(ok ? 'Friend code copied!' : 'Your code: ' + u.studentId);
@@ -967,7 +988,7 @@ async function pkPollInvites() {
     if (rows && rows.length && !pkInviteToast) {
       const inv = rows[rows.length - 1]; // 最旧的先处理
       try {
-        const rm = await pkApi(`/rest/v1/${PK_TABLE}?code=***}&select=status&limit=1`);
+        const rm = await pkApi(`/rest/v1/${PK_TABLE}?code=eq.${inv.room_code}&select=status&limit=1`);
         if (rm && rm.length && rm[0].status === 'waiting') pkShowInviteToast(inv);
         else pkApi(`/rest/v1/${INVITES_TABLE}?id=eq.${inv.id}`, { method: 'PATCH', body: JSON.stringify({ status: 'expired' }) }).catch(() => {});
       } catch (e) {}
